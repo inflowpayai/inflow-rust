@@ -21,6 +21,7 @@ enum Outcome {
     Rejected,
     Network,
     Pending,
+    PendingPoll,
     WrongChallenge,
     Hang,
     Malformed,
@@ -39,6 +40,7 @@ impl Transport for Platform {
     ) -> Pin<Box<dyn Future<Output = Result<TransportResponse, TransportError>> + Send + '_>> {
         let body: Value = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
         let cancelling = request.url.contains("/approvals/");
+        let polling = request.url.ends_with("/transactions/tx-pending/mpp");
         self.requests.lock().unwrap().push(request);
         Box::pin(async move {
             self.entered.notify_one();
@@ -48,6 +50,7 @@ impl Transport for Platform {
                 match self.outcome {
                     Outcome::Network => return Err(TransportError::Network),
                     Outcome::Hang => return std::future::pending().await,
+                    Outcome::PendingPoll if polling => return std::future::pending().await,
                     Outcome::Rejected => (
                         403,
                         json!({"code":"PAYMENT_DENIED","detail":"buyer declined","transactionId":"tx-denied"}),
@@ -55,6 +58,10 @@ impl Transport for Platform {
                     Outcome::Pending => (
                         200,
                         json!({"state":"pending","transactionId":"tx-pending","approvalId":"approval","retryAfterSeconds":3600}),
+                    ),
+                    Outcome::PendingPoll => (
+                        200,
+                        json!({"state":"pending","transactionId":"tx-pending","approvalId":"approval","retryAfterSeconds":0}),
                     ),
                     Outcome::Malformed => (200, json!({"state":"ready","credential":"bad"})),
                     Outcome::Ready | Outcome::WrongChallenge => {
@@ -431,19 +438,23 @@ async fn upstream_replays_the_request_body_and_returns_the_receipt_unchanged() {
 #[tokio::test]
 async fn dropping_a_pending_http_payment_cleans_up_only_its_known_approval() {
     tokio::time::timeout(Duration::from_secs(3), async {
-        let (payment, platform) = payment(Outcome::Pending);
+        let (payment, platform) = payment(Outcome::PendingPoll);
         let resource = Resource::new(vec![challenge("inflow", "pending")], 200, None).await;
         let sending = tokio::spawn(async move { send(&payment, &resource, "inflow/charge").await });
         platform.entered.notified().await;
-        // The creation response is synchronous after notification; await the next task turn
-        // so the payment owns its approval cleanup before dropping the request future.
-        tokio::task::yield_now().await;
+        // Polling begins only after the Buyer has recorded the approval ID.
+        platform.entered.notified().await;
+        assert!(
+            platform.requests.lock().unwrap()[1]
+                .url
+                .ends_with("/transactions/tx-pending/mpp")
+        );
         sending.abort();
         assert!(sending.await.unwrap_err().is_cancelled());
         platform.entered.notified().await;
         let calls = platform.requests.lock().unwrap();
-        assert_eq!(calls.len(), 2);
-        assert!(calls[1].url.ends_with("/approvals/approval/cancel"));
+        assert_eq!(calls.len(), 3);
+        assert!(calls[2].url.ends_with("/approvals/approval/cancel"));
     })
     .await
     .unwrap();
