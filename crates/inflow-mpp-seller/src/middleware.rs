@@ -71,9 +71,12 @@ fn payment_error(error: Error) -> MppError {
         // Only an explicit payment rejection invites another payment attempt.
         // Transport failures and malformed settlement responses can hide a completed charge.
         "MPP_PAYMENT_FAILED" if error.body["status"] == 402 => {
-            MppError::verification_failed_default()
+            if error.body["type"] == "https://paymentauth.org/problems/invalid-challenge" {
+                MppError::invalid_challenge_default()
+            } else {
+                MppError::verification_failed_default()
+            }
         }
-        "MPP_PAYMENT_FAILED" if error.body["status"] == 403 => MppError::CredentialReplayed(None),
         _ => MppError::Internal(error.to_string()),
     }
 }

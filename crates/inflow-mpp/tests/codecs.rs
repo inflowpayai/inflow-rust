@@ -12,6 +12,28 @@ fn challenge() -> PaymentChallenge {
 }
 
 #[test]
+fn native_mpp_parser_preserves_quoted_pairs_and_rejects_invalid_credential_headers() {
+    let header = r#"Payment id="id", realm="shop", method="inflow", intent="charge", request="e30", description="letter \u0041""#;
+    let wire = parse_challenges(&[header]).unwrap().remove(0);
+    let native = mpp::parse_www_authenticate(header).unwrap();
+    assert_eq!(wire.description.as_deref(), Some("letter u0041"));
+    assert_eq!(native.description, wire.description);
+    for value in ["Authorization", "", "Other-Authorization"] {
+        let malformed = format!(r#"{header}, header="{value}""#);
+        assert!(mpp::parse_www_authenticate(&malformed).is_err());
+        assert!(parse_challenges(&[&malformed]).is_err());
+    }
+    let valid = format!(r#"{header}, header="Payment-Authorization""#);
+    assert_eq!(
+        mpp::parse_www_authenticate(&valid)
+            .unwrap()
+            .header
+            .as_deref(),
+        Some("Payment-Authorization")
+    );
+}
+
+#[test]
 fn canonical_bytes_match_node_and_server_vector() {
     let value = json!({"recipient":"11111111-1111-1111-1111-111111111111", "methodDetails":{"rail":"balance"},"currency":"USDC","amount":"10.5"});
     let expected = "eyJhbW91bnQiOiIxMC41IiwiY3VycmVuY3kiOiJVU0RDIiwibWV0aG9kRGV0YWlscyI6eyJyYWlsIjoiYmFsYW5jZSJ9LCJyZWNpcGllbnQiOiIxMTExMTExMS0xMTExLTExMTEtMTExMS0xMTExMTExMTExMTEifQ";

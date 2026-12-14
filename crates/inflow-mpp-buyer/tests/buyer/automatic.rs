@@ -149,6 +149,15 @@ impl Resource {
         paid_status: u16,
         location: Option<String>,
     ) -> Self {
+        Self::with_paid_challenge(challenges, paid_status, location, None).await
+    }
+
+    async fn with_paid_challenge(
+        challenges: Vec<PaymentChallenge>,
+        paid_status: u16,
+        location: Option<String>,
+        paid_challenge: Option<PaymentChallenge>,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/resource", listener.local_addr().unwrap());
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -187,7 +196,12 @@ impl Resource {
                 let (status, extra) = if paid {
                     (
                         paid_status,
-                        if paid_status == 402 {
+                        if let Some(challenge) = &paid_challenge {
+                            format!(
+                                "WWW-Authenticate: {}\r\n",
+                                render_challenge(challenge).unwrap()
+                            )
+                        } else if paid_status == 402 {
                             challenge_headers
                         } else {
                             String::new()
@@ -366,17 +380,21 @@ async fn no_error_callback_is_required_and_paid_handler_failure_is_not_another_p
 
 #[tokio::test]
 async fn repeated_paid_challenge_does_not_create_a_second_payment() {
-    let (payment, platform) = payment(Outcome::Ready);
-    let resource = Resource::new(vec![challenge("inflow", "same")], 402, None).await;
-    assert_eq!(
-        send(&payment, &resource, "inflow/charge")
-            .await
-            .unwrap()
-            .status(),
-        402
-    );
-    assert_eq!(resource.requests.lock().unwrap().len(), 2);
-    assert_eq!(platform.requests.lock().unwrap().len(), 1);
+    for next in [None, Some(challenge("inflow", "replacement"))] {
+        let (payment, platform) = payment(Outcome::Ready);
+        let resource =
+            Resource::with_paid_challenge(vec![challenge("inflow", "original")], 402, None, next)
+                .await;
+        assert_eq!(
+            send(&payment, &resource, "inflow/charge")
+                .await
+                .unwrap()
+                .status(),
+            402
+        );
+        assert_eq!(resource.requests.lock().unwrap().len(), 2);
+        assert_eq!(platform.requests.lock().unwrap().len(), 1);
+    }
 }
 
 #[tokio::test]

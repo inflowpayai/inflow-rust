@@ -67,12 +67,10 @@ request objects, not to rebuild an already-issued challenge's encoded fields.
 
 ## Differences from upstream MPP
 
-`parse_challenges` rejects explicit `header="Authorization"`, empty values, and
-custom fields before upstream conversion. A valid challenge omits `header` for
-Authorization or selects Payment-Authorization explicitly. The native mpp parser
-normalizes explicit Authorization and empty values to omission; downstream code
-cannot recover that distinction. [Issue #730](https://github.com/tempoxyz/mpp-rs/issues/730)
-tracks this limitation in native parsing and automatic HTTP payment.
+Omit `header` to use `Authorization`, or set it to `Payment-Authorization`.
+Both `parse_challenges` and the native MPP parser reject other explicit values,
+including `Authorization` and the empty string. Both parse HTTP quoted-pairs
+literally: `\u0041` inside a quoted value becomes `u0041`, not `A`.
 
 `Receipt` is the upstream type. Read the optional funding token through
 `receipt.funding_currency()` rather than `receipt.extensions["fundingCurrency"]`.
@@ -82,13 +80,6 @@ for construction; a struct literal must include `funding_currency` (use `None`
 when the funding token is unknown).
 It is serialized as the same `fundingCurrency` JSON field and must be a string
 when present. Other extension fields, including `inflowTransactionId`, are retained.
-
-- **HTTP quoted strings:** upstream interprets `\u0041` inside a quoted header as
-  `A`. HTTP quoted-pair rules interpret it as `u0041`. This crate's header codec
-  follows HTTP semantics, matching the Node integration. The mismatch is tracked
-  in [issue #556](https://github.com/tempoxyz/mpp-rs/issues/556). Using upstream's
-  header parser directly does not apply this correction. Protocol types and
-  challenge signature verification remain upstream responsibilities.
 
 The dependency disables upstream default features; using codecs alone does not
 enable upstream wallet, Seller server, or framework integrations. The

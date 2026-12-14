@@ -99,7 +99,10 @@ impl HttpPayment {
         client: &ChargeClient,
         request: RequestBuilder,
     ) -> Result<Response, HttpError> {
-        client.send_with_payment(request, &Provider(self)).await
+        // A rejected paid request must not trigger another approval or resend.
+        client
+            .send_with_payment_max_retries(request, &Provider(self), 1)
+            .await
     }
 
     async fn credential(&self, challenge: &PaymentChallenge) -> Result<PaymentCredential, Error> {

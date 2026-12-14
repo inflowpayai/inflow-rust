@@ -33,7 +33,7 @@ fn problem(response: &Response<Vec<u8>>, status: u16, challenged: bool) -> Value
 
 #[tokio::test]
 async fn real_layer_settles_before_handler_and_preserves_application_response() {
-    for status in [200, 503] {
+    for status in [200, 403, 503] {
         let (seller, script) = seller(vec![
             Reply::Config(config()),
             Reply::Validate(json!({})),
@@ -134,35 +134,85 @@ async fn real_layer_challenges_missing_bad_and_wrong_offer_credentials_without_p
 
 #[tokio::test]
 async fn real_layer_rejections_and_uncertainty_never_deliver_or_expose_backend_errors() {
-    for (status, expected, challenged) in [(402, 402, true), (403, 403, false), (500, 500, false)] {
+    let cases = [
+        (402, Some("verification-failed"), 402, "verification-failed"),
+        (402, Some("invalid-challenge"), 402, "invalid-challenge"),
+        (
+            403,
+            Some("invalid-challenge"),
+            500,
+            "internal-payment-error",
+        ),
+        (403, None, 500, "internal-payment-error"),
+        (
+            500,
+            Some("verification-failed"),
+            500,
+            "internal-payment-error",
+        ),
+    ];
+    for (status, kind, expected, expected_kind) in cases {
         for during_settlement in [false, true] {
-            let mut replies = vec![Reply::Config(config())];
-            let failure = json!({"type":"https://paymentauth.org/problems/verification-failed", "status":status,"detail":"private-backend-detail"});
-            if during_settlement {
-                replies.push(Reply::Validate(json!({})));
-                replies.push(Reply::Receipt(json!({"problem":failure})));
-            } else {
-                replies.push(Reply::Validate(json!({"success":false,"problem":failure})));
+            for bind_body in [false, true] {
+                let mut replies = vec![Reply::Config(config())];
+                if during_settlement {
+                    replies.push(Reply::Validate(json!({})));
+                }
+                let rejection = match kind {
+                    Some(kind) => {
+                        let failure = json!({
+                            "type": format!("https://paymentauth.org/problems/{kind}"),
+                            "status": status,
+                            "detail": "private-backend-detail"
+                        });
+                        if during_settlement {
+                            Reply::Receipt(json!({"problem": failure}))
+                        } else {
+                            Reply::Validate(json!({"success": false, "problem": failure}))
+                        }
+                    }
+                    None => Reply::Status(status),
+                };
+                replies.push(rejection);
+                let (seller, script) = seller(replies).await;
+                let offer = offer(&seller);
+                let body = Bytes::from_static(b"query");
+                let request = Request::builder().header(
+                    "authorization",
+                    header(&offer, bind_body.then_some(&body[..])),
+                );
+                let response = if bind_body {
+                    crate::PaymentBodyLayer::new(offer)
+                        .with_problem_details(|bytes: Bytes| bytes.to_vec())
+                        .layer(service_fn(|_: Request<Full<Bytes>>| async {
+                            Err::<Response<Vec<u8>>, _>("failed payment delivered")
+                        }))
+                        .oneshot(request.body(Full::new(body)).unwrap())
+                        .await
+                        .unwrap()
+                } else {
+                    crate::PaymentLayer::new(offer)
+                        .with_problem_details(|bytes: Bytes| bytes.to_vec())
+                        .layer(service_fn(|_: Request<()>| async {
+                            Err::<Response<Vec<u8>>, _>("failed payment delivered")
+                        }))
+                        .oneshot(request.body(()).unwrap())
+                        .await
+                        .unwrap()
+                };
+                let details = problem(&response, expected, expected == 402);
+                assert_eq!(
+                    details["type"],
+                    format!("https://paymentauth.org/problems/{expected_kind}")
+                );
+                assert!(
+                    !String::from_utf8_lossy(response.body()).contains("private-backend-detail")
+                );
+                assert_eq!(
+                    script.requests.lock().unwrap().len(),
+                    if during_settlement { 3 } else { 2 }
+                );
             }
-            let (seller, _) = seller(replies).await;
-            let offer = offer(&seller);
-            let credential = header(&offer, None);
-            let app = service_fn(|_: Request<()>| async {
-                Err::<Response<Vec<u8>>, _>("failed payment delivered")
-            });
-            let response = crate::PaymentLayer::new(offer)
-                .with_problem_details(|bytes: Bytes| bytes.to_vec())
-                .layer(app)
-                .oneshot(
-                    Request::builder()
-                        .header("authorization", credential)
-                        .body(())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            problem(&response, expected, challenged);
-            assert!(!String::from_utf8_lossy(response.body()).contains("private-backend-detail"));
         }
     }
 }

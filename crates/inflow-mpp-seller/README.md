@@ -243,12 +243,17 @@ before `.with_problem_details(...)`. It buffers at most that many bytes and pass
 the original bytes to the handler. The default limit is 2 MiB. `PaymentLayer`
 does not bind payments to request-body contents.
 
-Malformed credentials, mismatched offers, and explicit payment rejections return
-a payment problem with a fresh challenge. An explicit 403 payment rejection is
-terminal and has no replacement challenge. Transport failures and unknown payment
-outcomes return a generic 500 problem without backend details or a fresh challenge.
-Neither kind of failure runs the handler. Direct `accept` calls retain the full
-structured error for applications that need their own error presentation.
+Malformed credentials, mismatched offers, and explicit 402 payment rejections
+return a payment problem with a fresh challenge. An already-used challenge
+returns 402 with an `invalid-challenge` problem.
+
+A 403 received during verification, a transport failure, or an unknown payment
+outcome returns a generic 500 without backend details or a fresh challenge.
+These failures do not run the handler. The upstream Tower layers cannot emit
+403 for a verifier failure ([mpp-rs #846](https://github.com/tempoxyz/mpp-rs/issues/846)).
+A 403 returned by your application after payment verification still passes
+through. Direct `accept` calls retain the underlying error for applications
+that need to choose their own response.
 
 The layer does not retry the handler or reverse payment if the handler fails.
 Upstream adds receipts only to successful application responses; a failed response
