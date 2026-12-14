@@ -62,6 +62,11 @@ from the coverage report. The tool also excludes `examples/`; its application
 tests run in the workspace but are not represented by SDK coverage percentages.
 Codecov receives the same `lcov.info` report and enforces 99% project and patch coverage.
 
+Build with stable Rust when the dependency tree contains `curve25519-dalek` 4.1.3.
+The [AVX-512 advisory](https://rustsec.org/advisories/RUSTSEC-2026-0620) affects
+nightly builds of that version when run on a compatible x86-64 CPU; stable
+builds do not enable the affected backend.
+
 The workspace uses coordinated crate versions. `Cargo.lock` records the dependency
 tree tested by CI; consumers resolve dependencies through each crate's manifest.
 

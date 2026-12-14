@@ -5,6 +5,7 @@ ignore = [
     { id = "RUSTSEC-2025-0141", reason = "The upstream Solana dependency chain requires bincode 1.3.3. This advisory reports discontinued maintenance, not a known vulnerability; no compatible maintained release is available." },
     { id = "RUSTSEC-2026-0387", reason = "Retain the upstream Alloy cryptography dependencies pending a compatible fix: https://github.com/alloy-rs/alloy/issues/4445." },
     { id = "RUSTSEC-2026-0441", reason = "The upstream Alloy dependency chain requires pin-utils through wasmtimer. This advisory reports discontinued maintenance, not a known vulnerability; no compatible maintained release is available." },
+    { id = "RUSTSEC-2026-0620", reason = "Solana dependencies require curve25519-dalek 4.1.3. The affected AVX-512 backend is not enabled on stable Rust for this version. Remove once the workspace no longer resolves an affected version." },
 ]
 
 [bans]
