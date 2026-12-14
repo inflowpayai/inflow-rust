@@ -220,19 +220,13 @@ challenge description. No concrete MCP client dependency is required by this cra
 
 ### Automatic MCP payment limitation
 
-Use the manual Buyer lifecycle for MCP payments. Upstream `mpp` 0.20.0's
-`McpPayment` tries another offered payment after an ordinary provider error,
-including a lost response from a remote wallet. The first payment may already
-have been accepted, so the next attempt could pay for the same tool call again.
-Its terminal uncertainty errors require a blockchain transaction hash or describe
-a session operation; neither represents every one-time payment through a remote
-wallet.
-
-This is tracked in [mpp-rs issue #727](https://github.com/tempoxyz/mpp-rs/issues/727).
-Do not adapt the manual Buyer into upstream's automatic MCP retry loop while
-this limitation applies. After an uncertain result, reconcile the original
-payment instead of trying another offer. The existing manual HTTP and MCP APIs
-remain usable; this limitation concerns automatic alternative-offer retries.
+Use the manual Buyer lifecycle for MCP payments. InFlow does not provide an
+automatic MCP Buyer adapter. Upstream `McpPayment` stops after an offer's provider
+fails and can report an unknown outcome without a blockchain transaction hash
+([upstream change](https://github.com/tempoxyz/mpp-rs/pull/733)). An automatic
+integration still needs to classify uncertain InFlow platform results correctly.
+After an uncertain result, reconcile the original payment instead of trying
+another offer.
 
 ## Waiting and cancellation
 
@@ -317,11 +311,6 @@ Do not log credentials or payment payloads.
 
 ## Upstream automatic-client compatibility
 
-`HttpPayment` connects the buyer to the native automatic HTTP client. That client
-parses headers before invoking our provider and therefore bypasses our corrected
-header parsing. [Issue #556](https://github.com/tempoxyz/mpp-rs/issues/556) tracks
-HTTP quoted-string handling; [issue #730](https://github.com/tempoxyz/mpp-rs/issues/730)
-tracks normalization of invalid explicit Authorization and empty header selections.
-Our provider rejects unsupported values that remain present, but cannot distinguish
-a value erased upstream from valid omission. Use `inflow_mpp::parse_challenges` and
-the explicit buyer workflow when that original wire distinction must be checked.
+`HttpPayment` connects the Buyer to the native automatic HTTP client and permits
+one paid send after the initial challenge. If that paid request returns another
+challenge, `HttpPayment` returns the response without paying or resending.
