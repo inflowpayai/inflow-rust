@@ -3736,9 +3736,9 @@ dependencies = [
 
 [[package]]
 name = "mpp"
-version = "0.20.0"
+version = "0.24.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7791aaaba5763e49e0df7143f2af5fddf8f2f2b784b3207aa44791ea07600e82"
+checksum = "4f9e6c049bfe76093c0c47e461c470aa88e5bf1de75d5fe5b88811624891b52a"
 dependencies = [
  "async-stream",
  "base64 0.22.1",
@@ -3759,6 +3759,7 @@ dependencies = [
  "tokio",
  "tower-layer",
  "tower-service",
+ "tracing",
 ]
 
 [[package]]
