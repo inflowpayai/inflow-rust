@@ -65,6 +65,11 @@ async fn buy() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+Managed Tempo charges require a positive amount in token base units. A zero
+charge requests proof of wallet ownership. Use an independently controlled
+wallet and verify the Seller realm for proofs. The shared treasury cannot
+prove an individual Buyer's wallet ownership.
+
 Choose `HttpPaymentMethod::Tempo` for Tempo charges or `HttpPaymentMethod::Card`
 with `CardPaymentOptions` for Visa CARD charges. Subscriptions use the manual
 Buyer API: upstream's `ChargeClient` handles charge intents only. Challenge
@@ -300,6 +305,21 @@ fails and can report an unknown outcome without a blockchain transaction hash
 integration still needs to classify uncertain InFlow platform results correctly.
 After an uncertain result, reconcile the original payment instead of trying
 another offer.
+
+Direct use of upstream's automatic `McpClient` has two separate retry risks.
+
+- [mpp-rs #896](https://github.com/tempoxyz/mpp-rs/issues/896) describes a new
+  payment after an `invalid-challenge` rejection carrying a replacement offer.
+  The original credential may already have been redeemed.
+- [mpp-rs #897](https://github.com/tempoxyz/mpp-rs/issues/897) describes a
+  credential resend based on challenge ID alone, even if the amount changes.
+  The original credential only covers the original terms.
+
+With `ChargeMethod::prepare` or `Buyer::prepare`, your application controls
+delivery. Create one credential per invocation. At most once, resend it only
+for an explicit payment request repeating the complete unexpired challenge.
+Stop on rejection, a changed offer, a server failure or an uncertain response.
+A resend cannot guarantee that the tool executes only once.
 
 ## Waiting and cancellation
 

@@ -1165,3 +1165,177 @@ async fn upstream_authorization_cannot_replace_method_policy_or_platform_approva
         assert_eq!(resource.requests.lock().unwrap().len(), 1);
     }
 }
+
+#[tokio::test]
+async fn managed_tempo_skips_wallet_proofs_and_accepts_one_unit() {
+    let (_, platform) = payment(Outcome::Ready);
+    let buyer = test_buyer(&platform);
+    let method = ChargeMethod::tempo(buyer.clone(), MethodLimits::default()).unwrap();
+    let token = CancellationToken::new();
+    for amount in ["0", "00", "-1", "bad"] {
+        let offer = priced("tempo", amount);
+        assert!(
+            buyer
+                .prepare(&offer, PaymentOptions::default(), &token)
+                .await
+                .is_err()
+        );
+        assert!(method.prepare(&offer, &token).await.is_err());
+    }
+    let automatic = HttpPayment::from_method(method).with_on_challenge(|offer| async move {
+        assert_eq!(offer.id, "unit");
+        Ok(true)
+    });
+    let proof = priced("tempo", "0");
+    let resource = Resource::new(vec![proof.clone()], 200, None).await;
+    assert!(send(&automatic, &resource, "tempo/charge").await.is_err());
+    assert_eq!(resource.requests.lock().unwrap().len(), 1);
+    assert!(platform.requests.lock().unwrap().is_empty());
+    let mut unit = priced("tempo", "1");
+    unit.id = "unit".into();
+    let mixed = Resource::new(vec![proof, unit], 200, None).await;
+    assert_eq!(
+        send(&automatic, &mixed, "tempo/charge")
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(platform.requests.lock().unwrap().len(), 1);
+}
+
+mod mcp {
+    use super::*;
+    use ::mpp::{
+        MppError, PaymentCredential,
+        client::{PaymentContext, PaymentProvider},
+        mcp::client::{McpClientError, ToolCaller, wrap},
+    };
+
+    #[derive(Clone)]
+    struct Provider(ChargeMethod);
+    impl PaymentProvider for Provider {
+        fn supports(&self, method: &str, intent: &str) -> bool {
+            method == "inflow" && intent == "charge"
+        }
+        async fn pay(&self, challenge: &PaymentChallenge) -> Result<PaymentCredential, MppError> {
+            let payment = self
+                .0
+                .prepare(challenge, &CancellationToken::new())
+                .await
+                .map_err(|e| MppError::UnknownPaymentOutcome {
+                    reference: e
+                        .body
+                        .get("transactionId")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                })?;
+            let reference = payment.transaction_id().map(str::to_owned);
+            let ready = payment
+                .wait(WaitOptions {
+                    poll_interval: Duration::ZERO,
+                    timeout: Duration::from_millis(15),
+                })
+                .await
+                .map_err(|_| MppError::UnknownPaymentOutcome { reference })?;
+            Ok(PaymentCredential {
+                challenge: ready.challenge.to_echo(),
+                payload: Value::Object(ready.payload),
+                source: ready.source,
+            })
+        }
+    }
+    struct Tool {
+        sends: Mutex<Vec<Value>>,
+    }
+    impl ToolCaller for Tool {
+        type Params = Option<PaymentCredential>;
+        type Output = Vec<PaymentChallenge>;
+        type Error = &'static str;
+        async fn call_tool(&self, params: Self::Params) -> Result<Self::Output, Self::Error> {
+            let Some(credential) = params else {
+                return Ok(vec![challenge("inflow", "a"), challenge("inflow", "b")]);
+            };
+            let mut sends = self.sends.lock().unwrap();
+            sends.push(json!(credential));
+            Err("lost")
+        }
+        fn payment_challenges_from_error(&self, _: &Self::Error) -> Option<Vec<PaymentChallenge>> {
+            None
+        }
+        fn payment_challenges_from_output(
+            &self,
+            output: &Self::Output,
+        ) -> Option<Vec<PaymentChallenge>> {
+            (!output.is_empty()).then(|| output.clone())
+        }
+        fn attach_credential(
+            &self,
+            params: &mut Self::Params,
+            credential: &PaymentCredential,
+        ) -> Result<(), MppError> {
+            *params = Some(credential.clone());
+            Ok(())
+        }
+    }
+    #[tokio::test]
+    async fn uncertain_creation_or_delivery_never_pays_the_second_offer() {
+        for outcome in [
+            Outcome::Network,
+            Outcome::PendingPoll,
+            Outcome::Malformed,
+            Outcome::Ready,
+        ] {
+            let (_, platform) = payment(outcome);
+            let client = wrap(
+                Tool {
+                    sends: Mutex::default(),
+                },
+                Provider(limited_method(&platform, "inflow")),
+                PaymentContext {
+                    url: "https://shop/mcp".parse().unwrap(),
+                    headers: Default::default(),
+                    http_client: None,
+                },
+            );
+            let failure = client.call_tool(None).await.unwrap_err();
+            let requests = platform.requests.lock().unwrap();
+            assert_eq!(
+                requests
+                    .iter()
+                    .filter(|r| r.url.ends_with("/transactions/mpp"))
+                    .count(),
+                1
+            );
+            assert_eq!(
+                requests
+                    .iter()
+                    .filter(|r| r.url.contains("/approvals/"))
+                    .count(),
+                usize::from(matches!(outcome, Outcome::PendingPoll))
+            );
+            let sent = client.caller().sends.lock().unwrap();
+            if matches!(outcome, Outcome::Ready) {
+                assert!(matches!(failure, McpClientError::Transport("lost")));
+                assert_eq!(sent.len(), 1);
+                assert_eq!(sent[0]["challenge"]["id"], "a");
+                continue;
+            }
+            assert!(sent.is_empty());
+            let McpClientError::Payment(MppError::UnknownPaymentOutcome { reference }) = failure
+            else {
+                panic!("unexpected error: {failure:?}")
+            };
+            if matches!(outcome, Outcome::PendingPoll) {
+                assert!(
+                    requests
+                        .iter()
+                        .any(|r| r.url.ends_with("/transactions/tx-pending/mpp"))
+                );
+                assert_eq!(reference.as_deref(), Some("tx-pending"));
+            } else {
+                assert_eq!(reference, None)
+            }
+        }
+    }
+}

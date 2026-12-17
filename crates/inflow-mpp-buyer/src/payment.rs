@@ -47,6 +47,24 @@ impl Default for WaitOptions {
 #[derive(Clone)]
 pub struct Buyer(MppClient);
 
+pub(crate) fn validate_managed_request(
+    challenge: &PaymentChallenge,
+    request: &Value,
+) -> Result<(), Error> {
+    validate_request(
+        challenge.method.as_str(),
+        challenge.intent.as_str(),
+        request,
+    )?;
+    if challenge.method.as_str() == "tempo" && request["amount"] == "0" {
+        return Err(Error::new(
+            "UNSUPPORTED_MPP_METHOD",
+            "managed Tempo payments cannot prove wallet ownership",
+        ));
+    }
+    Ok(())
+}
+
 impl Buyer {
     /// Uses a linked Visa card; InFlow checks ownership and the available allowance.
     pub async fn prepare_card(
@@ -130,11 +148,7 @@ impl Buyer {
             ));
         }
         render_challenge(challenge)?;
-        validate_request(
-            challenge.method.as_str(),
-            challenge.intent.as_str(),
-            &decode(challenge.request.raw())?,
-        )?;
+        validate_managed_request(challenge, &decode(challenge.request.raw())?)?;
         if challenge.is_expired() {
             return Err(expired());
         }
