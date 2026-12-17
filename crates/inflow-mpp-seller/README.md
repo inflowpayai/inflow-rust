@@ -63,7 +63,12 @@ production is the default.
 The challenge-signing secret belongs to your Service and is separate from the
 InFlow API key. Use a randomly generated secret of at least 32 bytes, store it
 securely, and share it across instances that accept the same challenges.
-Changing it invalidates outstanding challenges.
+For routine rotation, keep the old key in `SellerOptions::secret_key` and call
+`seller.with_previous_secret_key(new_key)?` before building offers on every instance.
+Once all instances accept both keys, roll out the new signing key with the old key
+as the verification-only argument. After the last old signer stops, wait until all
+its challenges expire (five minutes by default), then omit the builder call.
+Only the key in `SellerOptions` signs challenges.
 
 ```no_run
 use inflow_mpp_seller::{

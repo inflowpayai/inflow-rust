@@ -52,7 +52,7 @@ struct Inner {
 }
 
 #[derive(Clone)]
-pub struct Seller(Arc<Inner>);
+pub struct Seller(Arc<Inner>, Option<Arc<str>>);
 
 impl Seller {
     /// Loads authenticated configuration before returning. Retry construction after a failed load.
@@ -75,11 +75,24 @@ impl Seller {
         {
             return Err(invalid("invalid Seller configuration"));
         }
-        Ok(Self(Arc::new(Inner {
-            client,
-            config,
-            options,
-        })))
+        Ok(Self(
+            Arc::new(Inner {
+                client,
+                config,
+                options,
+            }),
+            None,
+        ))
+    }
+
+    /// Accept challenges signed with one additional secret on offers built from this seller.
+    /// New challenges always use `SellerOptions::secret_key`.
+    pub fn with_previous_secret_key(mut self, key: String) -> Result<Self, Error> {
+        if key.len() < 32 {
+            return Err(invalid("signing secret must be at least 32 bytes"));
+        }
+        self.1 = Some(key.into());
+        Ok(self)
     }
 
     /// Creates route terms. InFlow uses decimal currency, Stripe/CARD use USD dollars, Tempo uses base units.
@@ -295,6 +308,9 @@ impl Offer {
             &self.seller.0.options.secret_key,
         )
         .with_requires_auth(self.options.requires_auth);
+        if let Some(previous) = self.seller.1.as_deref() {
+            server = server.with_previous_secret_keys([previous]);
+        }
         if let Some(opaque) = &self.options.opaque {
             server = server.with_opaque(opaque.clone());
         }
