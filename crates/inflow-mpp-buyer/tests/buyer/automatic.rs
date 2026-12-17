@@ -1,7 +1,10 @@
 use inflow_core::{Transport, TransportError, TransportRequest, TransportResponse};
 use inflow_mpp::{Base64UrlJson, encode, render_challenge};
 use inflow_mpp_buyer::*;
-use mpp::client::ChargeClient;
+use mpp::client::{
+    ChargeClient,
+    spend::{AssetLimit, SpendingLimits},
+};
 use serde_json::{Value, json};
 use std::{
     future::Future,
@@ -101,12 +104,7 @@ fn payment(outcome: Outcome) -> (HttpPayment, Arc<Platform>) {
         requests: Mutex::default(),
         entered: Notify::new(),
     });
-    let buyer = Buyer::new(ClientOptions {
-        authentication: Authentication::ApiKey("platform-secret".into()),
-        transport: Some(platform.clone()),
-        ..Default::default()
-    })
-    .unwrap();
+    let buyer = test_buyer(&platform);
     (
         HttpPayment::new(
             buyer,
@@ -214,6 +212,8 @@ impl Resource {
                             String::new()
                         },
                     )
+                } else if challenges.is_empty() && location.is_none() {
+                    (200, String::new())
                 } else if let Some(location) = &location {
                     (307, format!("Location: {location}\r\n"))
                 } else {
@@ -622,6 +622,12 @@ async fn cancellation_is_request_local_and_pending_timeout_preserves_transaction
 #[tokio::test]
 async fn per_request_method_options_do_not_mutate_other_requests() {
     let (base, platform) = payment(Outcome::Ready);
+    let offers = Arc::new(Mutex::new(Vec::new()));
+    let seen = offers.clone();
+    let base = base.with_on_challenge(move |offer| {
+        seen.lock().unwrap().push(json!(offer));
+        async { Ok(true) }
+    });
     let first = base
         .clone()
         .with_instrument_id(Some("12345678-1234-1234-1234-123456789abc".into()))
@@ -642,6 +648,9 @@ async fn per_request_method_options_do_not_mutate_other_requests() {
             .status(),
         200
     );
+    let offers = offers.lock().unwrap();
+    assert_eq!(offers.len(), 2);
+    assert_eq!(offers[0], offers[1]);
     let calls = platform.requests.lock().unwrap();
     let bodies: Vec<Value> = calls
         .iter()
@@ -715,22 +724,21 @@ async fn card_options_and_invalid_selectors_use_existing_buyer_validation() {
     );
 }
 
+fn test_buyer(platform: &Arc<Platform>) -> Buyer {
+    Buyer::new(ClientOptions {
+        authentication: Authentication::ApiKey("platform-secret".into()),
+        transport: Some(platform.clone()),
+        ..Default::default()
+    })
+    .unwrap()
+}
+
 fn configured(
     platform: &Arc<Platform>,
     method: HttpPaymentMethod,
     limits: MethodLimits,
 ) -> HttpPayment {
-    HttpPayment::new_with_limits(
-        Buyer::new(ClientOptions {
-            authentication: Authentication::ApiKey("platform-secret".into()),
-            transport: Some(platform.clone()),
-            ..Default::default()
-        })
-        .unwrap(),
-        method,
-        limits,
-    )
-    .unwrap()
+    HttpPayment::new_with_limits(test_buyer(platform), method, limits).unwrap()
 }
 
 #[tokio::test]
@@ -842,4 +850,318 @@ async fn limits_filter_native_offers_and_survive_request_overrides() {
     assert_eq!(platform.requests.lock().unwrap().len(), 1);
     let tempo = configured(&platform, HttpPaymentMethod::Tempo, MethodLimits::default());
     assert!(tempo.with_instrument_id(None).is_err());
+}
+
+fn priced(method: &str, amount: &str) -> PaymentChallenge {
+    let mut offer = challenge(method, "purchase");
+    let mut request: Value = offer.request.decode().unwrap();
+    request["amount"] = json!(amount);
+    offer.request = Base64UrlJson::from_value(&request).unwrap();
+    offer
+}
+
+fn limited_method(platform: &Arc<Platform>, method: &str) -> ChargeMethod {
+    let buyer = test_buyer(platform);
+    match method {
+        "card" => ChargeMethod::card(
+            buyer,
+            CardPaymentOptions {
+                merchant: Merchant {
+                    name: "Test Shop".into(),
+                    url: "https://shop.example".into(),
+                    country_code: "US".into(),
+                },
+                instrument_id: None,
+            },
+            MethodLimits {
+                max_atomic_amount: Some("50".into()),
+                ..Default::default()
+            },
+        ),
+        "tempo" => ChargeMethod::tempo(
+            buyer,
+            MethodLimits {
+                max_atomic_amount: Some("1000000".into()),
+                currencies: Some(vec!["0x20c0000000000000000000000000000000000000".into()]),
+                ..Default::default()
+            },
+        ),
+        _ => ChargeMethod::inflow(
+            buyer,
+            None,
+            MethodLimits {
+                max_amount: Some("5".into()),
+                currencies: Some(vec!["USDC".into(), "USDT".into()]),
+                ..Default::default()
+            },
+        ),
+    }
+    .unwrap()
+}
+
+#[tokio::test]
+async fn shared_limits_precede_manual_and_automatic_payments() {
+    let token = CancellationToken::new();
+    for (name, exact, above) in [
+        ("card", "50", "51"),
+        ("tempo", "1000000", "1000001"),
+        ("inflow", "5", "5.01"),
+    ] {
+        let (_, platform) = payment(Outcome::Ready);
+        let method = limited_method(&platform, name);
+        let method = if name == "tempo" {
+            method
+        } else {
+            method
+                .with_instrument_id(Some("12345678-1234-1234-1234-123456789abc".into()))
+                .unwrap()
+        };
+        let automatic = HttpPayment::from_method(method.clone())
+            .with_on_challenge(|_| async { panic!("ineligible offer") });
+        let over = priced(name, above);
+        assert_eq!(
+            method.prepare(&over, &token).await.err().unwrap().code,
+            "MPP_PAYMENT_LIMIT"
+        );
+        let resource = Resource::new(vec![over], 200, None).await;
+        assert!(
+            send(&automatic, &resource, &format!("{name}/charge"))
+                .await
+                .is_err()
+        );
+        assert!(platform.requests.lock().unwrap().is_empty());
+        let offer = priced(name, exact);
+        let credential = method
+            .prepare(&offer, &token)
+            .await
+            .unwrap()
+            .wait(WaitOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(credential.challenge.request.raw(), offer.request.raw());
+        assert_eq!(platform.requests.lock().unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn manual_method_checks_intent_and_method_and_preserves_pending_approval() {
+    let (_, platform) = payment(Outcome::Pending);
+    let method = limited_method(&platform, "inflow");
+    let token = CancellationToken::new();
+    let mut subscription = challenge("inflow", "recurring");
+    subscription.intent = "subscription".into();
+    for wrong in [subscription, challenge("card", "other")] {
+        assert_eq!(
+            method.prepare(&wrong, &token).await.err().unwrap().code,
+            "UNSUPPORTED_MPP_METHOD"
+        );
+    }
+    assert!(platform.requests.lock().unwrap().is_empty());
+    let handle = method
+        .prepare(&challenge("inflow", "pending"), &token)
+        .await
+        .unwrap();
+    assert_eq!(handle.transaction_id(), Some("tx-pending"));
+    handle.cancel().await.unwrap();
+    assert_eq!(
+        handle
+            .wait(WaitOptions::default())
+            .await
+            .err()
+            .unwrap()
+            .code,
+        "MPP_PAYMENT_CANCELLED"
+    );
+    assert_eq!(platform.requests.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn selected_offer_policy_is_final_and_awaited() {
+    for (decision, code) in [
+        (Ok(false), "MPP_POLICY_DECLINED"),
+        (Err("lookup failed".to_string()), "MPP_POLICY_FAILED"),
+        (Ok(true), ""),
+        (Ok(true), "MPP_PAYMENT_CANCELLED"),
+    ] {
+        let (_, platform) = payment(Outcome::Ready);
+        let token = CancellationToken::new();
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let payment = HttpPayment::from_method(limited_method(&platform, "inflow"))
+            .with_cancellation(token.clone())
+            .with_on_challenge({
+                let (entered, release, calls) = (entered.clone(), release.clone(), calls.clone());
+                move |offer| {
+                    calls.lock().unwrap().push(offer.id.clone());
+                    entered.notify_one();
+                    let (release, decision) = (release.clone(), decision.clone());
+                    async move {
+                        release.notified().await;
+                        decision
+                    }
+                }
+            });
+        let free = Resource::new(vec![], 200, None).await;
+        assert_eq!(
+            send(&payment, &free, "inflow/charge")
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+        assert!(calls.lock().unwrap().is_empty());
+        let mut selected = challenge("inflow", "selected");
+        selected.request =
+            Base64UrlJson::from_value(&json!({"amount":"4","currency":"USDT"})).unwrap();
+        let resource = Resource::new(
+            vec![
+                priced("inflow", "6"),
+                selected,
+                challenge("inflow", "other"),
+            ],
+            402,
+            None,
+        )
+        .await;
+        let (result, ()) = tokio::join!(send(&payment, &resource, "inflow/charge"), async {
+            tokio::time::timeout(Duration::from_secs(2), entered.notified())
+                .await
+                .unwrap();
+            assert!(platform.requests.lock().unwrap().is_empty());
+            if code == "MPP_PAYMENT_CANCELLED" {
+                token.cancel()
+            } else {
+                release.notify_one()
+            }
+        });
+        assert_eq!(*calls.lock().unwrap(), ["selected"]);
+        if code.is_empty() {
+            assert_eq!(result.unwrap().status(), 402);
+            assert_eq!(platform.requests.lock().unwrap().len(), 1);
+            assert_eq!(resource.requests.lock().unwrap().len(), 2);
+        } else {
+            assert!(result.unwrap_err().to_string().contains(code));
+            assert!(platform.requests.lock().unwrap().is_empty());
+            assert_eq!(resource.requests.lock().unwrap().len(), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn upstream_limits_use_raw_units_before_contacting_inflow() {
+    for (name, asset, cap, amount, allowed) in [
+        ("card", "usd", 50, "50", true),
+        ("card", "usd", 50, "51", false),
+        (
+            "tempo",
+            "0x20c0000000000000000000000000000000000000",
+            1000000,
+            "1000000",
+            true,
+        ),
+        (
+            "tempo",
+            "0x20c0000000000000000000000000000000000000",
+            1000000,
+            "1000001",
+            false,
+        ),
+        ("inflow", "USDC", 1, "1", true),
+        ("inflow", "USDC", 1, "1.01", false),
+    ] {
+        let (_, platform) = payment(Outcome::Ready);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let observed = seen.clone();
+        let limits = SpendingLimits::new()
+            .max_payment([AssetLimit::new(name, asset, cap)])
+            .authorize(move |terms, _| {
+                observed.lock().unwrap().push(terms.amount);
+                Ok(())
+            });
+        let method = match name {
+            "card" => HttpPaymentMethod::Card(CardPaymentOptions {
+                merchant: Merchant {
+                    name: "Test Shop".into(),
+                    url: "https://shop.example".into(),
+                    country_code: "US".into(),
+                },
+                instrument_id: None,
+            }),
+            "tempo" => HttpPaymentMethod::Tempo,
+            _ => HttpPaymentMethod::Inflow {
+                instrument_id: None,
+            },
+        };
+        let automatic =
+            HttpPayment::new(test_buyer(&platform), method).with_spending_limits(limits);
+        let resource = Resource::new(vec![priced(name, amount)], 200, None).await;
+        let result = send(&automatic, &resource, &format!("{name}/charge")).await;
+        if allowed {
+            assert_eq!(result.unwrap().status(), 200);
+            assert_eq!(*seen.lock().unwrap(), [cap]);
+        } else {
+            assert!(result.is_err());
+            assert!(seen.lock().unwrap().is_empty());
+        }
+        assert_eq!(
+            platform.requests.lock().unwrap().len(),
+            usize::from(allowed)
+        );
+        assert_eq!(
+            resource.requests.lock().unwrap().len(),
+            1 + usize::from(allowed)
+        );
+    }
+}
+
+#[tokio::test]
+async fn upstream_authorization_cannot_replace_method_policy_or_platform_approval() {
+    for refuse in [true, false] {
+        let (_, platform) = payment(Outcome::Rejected);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let observed = seen.clone();
+        let limits = SpendingLimits::new().authorize(move |terms, offer| {
+            observed
+                .lock()
+                .unwrap()
+                .push((offer.id.clone(), terms.amount));
+            if refuse {
+                Err("local refusal".into())
+            } else {
+                Ok(())
+            }
+        });
+        let automatic = HttpPayment::from_method(limited_method(&platform, "inflow"))
+            .with_spending_limits(limits)
+            .with_on_challenge(|_| async { Ok(true) });
+        let resource = Resource::new(
+            vec![
+                priced("inflow", "6"),
+                challenge("inflow", "eligible"),
+                challenge("inflow", "alternative"),
+            ],
+            200,
+            None,
+        )
+        .await;
+        let error = send(&automatic, &resource, "inflow/charge")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(if refuse {
+                "local refusal"
+            } else {
+                "PAYMENT_DENIED"
+            }),
+            "{error}"
+        );
+        assert_eq!(*seen.lock().unwrap(), [("eligible".to_string(), 1)]);
+        assert_eq!(
+            platform.requests.lock().unwrap().len(),
+            usize::from(!refuse)
+        );
+        assert_eq!(resource.requests.lock().unwrap().len(), 1);
+    }
 }
