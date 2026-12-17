@@ -84,6 +84,11 @@ workflow, first-publication token setup, and Trusted Publishing configuration.
 
 For differences from upstream MPP credential and header handling, see the
 [MPP compatibility notes](crates/inflow-mpp/README.md#differences-from-upstream-mpp).
+For Buyer applications that need to decline a selected HTTP offer, see the
+[Buyer compatibility notes](crates/inflow-mpp-buyer/README.md#upstream-automatic-client-compatibility)
+and [mpp-rs #894](https://github.com/tempoxyz/mpp-rs/issues/894).
+For offer selection when a charge exceeds the HTTP spending limit, see
+[mpp-rs #895](https://github.com/tempoxyz/mpp-rs/issues/895).
 For Seller integration limitations, see the
 [Seller compatibility notes](crates/inflow-mpp-seller/README.md#upstream-differences-and-limitations).
 

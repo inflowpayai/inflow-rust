@@ -113,6 +113,73 @@ fn limited(buyer: Buyer) -> Result<HttpPayment, Error> {
 }
 ```
 
+### Share limits across manual and automatic payments
+
+Use `ChargeMethod::inflow`, `ChargeMethod::tempo` or `ChargeMethod::card` to
+bind a Buyer to one charge method. For manual HTTP or MCP, call `prepare` on
+that method, then wait for the credential or call `payment.cancel().await`.
+The same method can drive automatic HTTP. Changing its instrument leaves
+the limits intact. Direct calls to `Buyer::prepare` and `Buyer::prepare_card`
+do not inherit another method's limits.
+
+```no_run
+# use inflow_mpp_buyer::{Buyer, CancellationToken, ChargeMethod, Credential, Error, HttpPayment, MethodLimits, PaymentChallenge};
+# async fn example(buyer: Buyer, challenge: &PaymentChallenge, cancellation: &CancellationToken) -> Result<(HttpPayment, Credential), Error> {
+let method = ChargeMethod::inflow(buyer, None, MethodLimits {
+    max_amount: Some("5".into()),
+    currencies: Some(vec!["USDC".into()]),
+    ..Default::default()
+})?;
+let automatic = HttpPayment::from_method(method.clone());
+let payment = method.prepare(challenge, cancellation).await?;
+let credential = payment.wait(Default::default()).await?;
+# Ok((automatic, credential))
+# }
+```
+
+### Automatic HTTP policy
+
+Use `with_on_challenge` to check the selected seller offer before requesting
+a credential. The callback receives a copy of the challenge without Buyer
+options. It only runs for automatic HTTP. For example, an application that
+expects a specific seller realm can decline any other offer.
+
+```no_run
+# use inflow_mpp_buyer::HttpPayment;
+# fn configure(payment: HttpPayment) -> HttpPayment {
+payment.with_on_challenge(|offer| async move {
+    Ok(offer.realm == "reports.example")
+})
+# }
+```
+
+`Ok(true)` continues through InFlow's normal approval process. `Ok(false)`
+stops with `MPP_POLICY_DECLINED`. Returning `Err(String)` stops with
+`MPP_POLICY_FAILED`. Use a message safe to include in the HTTP error.
+Neither outcome triggers fallback, platform contact or a paid retry.
+Cancelling the request token also stops a pending decision.
+
+`with_spending_limits` accepts upstream `mpp::client::spend::SpendingLimits`.
+Its `LimitedProvider` filters offers by `max_payment` and runs the synchronous
+`authorize` check before the application callback. Method limits still apply.
+Upstream expects integers in raw units, including CARD cents and Tempo token
+base units. An InFlow price of `"1.01"` is ineligible with upstream spending
+checks enabled, while `"1"` counts as one raw unit. Use `MethodLimits` for
+decimal InFlow prices. Per-payment limits do not track cumulative spend.
+
+If the first HTTP offer exceeds `max_payment`, mpp-rs can pay a later offer within
+the limit. TypeScript's `mppx` stops instead. See [mpp-rs #895](https://github.com/tempoxyz/mpp-rs/issues/895).
+
+```no_run
+# use inflow_mpp_buyer::HttpPayment;
+use mpp::client::spend::{AssetLimit, SpendingLimits};
+# fn cap_card(payment: HttpPayment) -> HttpPayment {
+payment.with_spending_limits(
+    SpendingLimits::new().max_payment([AssetLimit::new("card", "usd", 500)])
+)
+# }
+```
+
 ### Structured errors
 
 Normal callers handle upstream's `HttpError`. An InFlow credential-creation error
@@ -130,8 +197,8 @@ fn observe(payment: HttpPayment) -> HttpPayment {
 }
 ```
 
-The callback is synchronous and must not block or panic. It observes InFlow
-credential failures, not resource HTTP errors or upstream challenge-parser errors.
+The callback is synchronous and must not block or panic. It observes local policy declines and failures as well as InFlow credential errors.
+Upstream spending, challenge parsing and resource errors bypass it.
 It does not retry a payment. A missing wallet response can leave payment outcome
 unknown; reconcile the original operation instead of assuming it failed.
 Successful payment followed by a resource error likewise does not trigger a
@@ -144,6 +211,12 @@ upstream's automatic MCP payment loop:
 use inflow_mpp_buyer::HttpPayment;
 fn requires_provider<P: mpp::client::PaymentProvider>() {}
 requires_provider::<HttpPayment>();
+```
+
+```compile_fail
+use inflow_mpp_buyer::ChargeMethod;
+fn requires_provider<P: mpp::client::PaymentProvider>() {}
+requires_provider::<ChargeMethod>();
 ```
 
 ## Obtain a credential manually
@@ -314,3 +387,10 @@ Do not log credentials or payment payloads.
 `HttpPayment` connects the Buyer to the native automatic HTTP client and permits
 one paid send after the initial challenge. If that paid request returns another
 challenge, `HttpPayment` returns the response without paying or resending.
+
+Returning `None` from the upstream `on_challenge_received` event handler means
+the handler did not supply a credential. It does **not** decline the purchase.
+For example, if your application needs to check whether it already owns a report,
+use `HttpPayment::with_on_challenge` to stop payment.
+[mpp-rs #894](https://github.com/tempoxyz/mpp-rs/issues/894) tracks a request
+for an asynchronous decision before the HTTP client creates a credential.
