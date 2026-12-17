@@ -924,3 +924,84 @@ async fn optional_source_is_omitted_not_replaced_with_null() {
         "MPP_PAYMENT_FAILED"
     );
 }
+
+#[tokio::test]
+async fn seller_key_rotation_preserves_outstanding_challenges_only_during_overlap() {
+    let cancel = CancellationToken::new();
+    let body = Some(b"report".as_slice());
+    let (old, _) = seller(vec![Reply::Config(config()), Reply::Validate(json!({}))]).await;
+    assert!(
+        old.clone()
+            .with_previous_secret_key("x".repeat(31))
+            .is_err()
+    );
+    let key = "n".repeat(32);
+    let (client, script) = transport(vec![
+        Reply::Config(config()),
+        Reply::Validate(json!({})),
+        Reply::Validate(json!({})),
+        Reply::Receipt(receipt()),
+        Reply::Validate(json!({})),
+    ]);
+    let new = Seller::new(
+        client,
+        SellerOptions {
+            secret_key: key.clone(),
+            ..options()
+        },
+        &cancel,
+    )
+    .await
+    .unwrap();
+    let staged = offer(&old.clone().with_previous_secret_key(key).unwrap());
+    let rotated = offer(
+        &new.clone()
+            .with_previous_secret_key(options().secret_key)
+            .unwrap(),
+    );
+    let prior = credential(&staged, body);
+    let current = credential(&rotated, body);
+    let expired = old
+        .offer(
+            Method::Inflow,
+            json!({"amount":"1.25","currency":"USDC"}),
+            ChallengeOptions {
+                expires: Some("2000-01-01T00:00:00Z".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let changed = old
+        .offer(
+            Method::Inflow,
+            json!({"amount":"2","currency":"USDC"}),
+            ChallengeOptions::default(),
+        )
+        .unwrap();
+    assert!(
+        rotated
+            .accept(&credential(&expired, body), body, &cancel)
+            .await
+            .is_err()
+    );
+    assert!(
+        rotated
+            .accept(&credential(&changed, body), body, &cancel)
+            .await
+            .is_err()
+    );
+    assert!(
+        rotated
+            .accept(&prior, Some(b"other"), &cancel)
+            .await
+            .is_err()
+    );
+    assert!(offer(&old).validate(&current, body, &cancel).await.is_err());
+    assert!(offer(&new).validate(&prior, body, &cancel).await.is_err());
+    assert_eq!(script.requests.lock().unwrap().len(), 1);
+    staged.validate(&current, body, &cancel).await.unwrap();
+    rotated.validate(&prior, body, &cancel).await.unwrap();
+    rotated.accept(&prior, body, &cancel).await.unwrap();
+    offer(&new).validate(&current, body, &cancel).await.unwrap();
+    assert!(script.replies.lock().unwrap().is_empty());
+}
