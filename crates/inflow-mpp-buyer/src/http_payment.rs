@@ -151,10 +151,8 @@ impl HttpPayment {
     }
 }
 
-// Keep the native provider private: MCP retries alternative offers after uncertain failures.
-// https://github.com/tempoxyz/mpp-rs/issues/727 must be fixed before exposing it to MCP.
-// Require a real upstream regression test proving no second payment after a lost response,
-// without inventing a blockchain hash or treating a one-time charge as a session.
+// Keep this HTTP provider private. The automatic MCP loop can buy a replacement
+// offer or reuse a credential on changed terms (mpp-rs #896 and #897).
 #[derive(Clone)]
 struct Provider<'a>(&'a HttpPayment);
 

@@ -107,11 +107,7 @@ impl MethodLimits {
             .request
             .decode()
             .map_err(|_| invalid("invalid challenge request"))?;
-        inflow_mpp::validate_request(
-            challenge.method.as_str(),
-            challenge.intent.as_str(),
-            &request,
-        )?;
+        crate::payment::validate_managed_request(challenge, &request)?;
         let tempo = challenge.method.as_str() == "tempo";
         let allowed = |list: &Option<Vec<String>>, value: &Value| {
             list.as_ref().is_none_or(|values| {
