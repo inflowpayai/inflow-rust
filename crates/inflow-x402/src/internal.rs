@@ -214,6 +214,69 @@ fn extension_responses(headers: &HeaderMap) -> Option<serde_json::Map<String, Va
         .cloned()
 }
 
+pub fn supports_solana_terms(offer: &Value, kind: Option<&Value>) -> bool {
+    if offer["scheme"] != "exact"
+        || !offer["network"]
+            .as_str()
+            .is_some_and(|n| n.starts_with("solana:"))
+    {
+        return true;
+    }
+    let extra = &offer["extra"];
+    if kind.is_some() && extra.get("ataCreationRequired").is_some_and(|v| v != false) {
+        return false;
+    }
+    let Some(splits) = extra.get("splits") else {
+        return true;
+    };
+    let Some(splits) = splits.as_array() else {
+        return false;
+    };
+    if splits.is_empty() {
+        return true;
+    }
+    // External Rust schemes have no split capability contract.
+    let limit = kind
+        .filter(|k| k["x402Version"] == 2)
+        .and_then(|k| k["extra"]["maxSplits"].as_u64())
+        .unwrap_or(0)
+        .min(8);
+    if splits.len() as u64 > limit {
+        return false;
+    }
+    let mut owners = std::collections::HashSet::new();
+    let mut remainder = 0;
+    for leg in std::iter::once(offer).chain(splits) {
+        let Some(owner) = leg["payTo"].as_str() else {
+            return false;
+        };
+        if five8::decode_32(owner, &mut [0; 32]).is_err() || !owners.insert(owner) {
+            return false;
+        }
+        let Some(amount) = leg["amount"]
+            .as_str()
+            .filter(|s| !s.starts_with(['0', '+']))
+            .and_then(|s| s.parse::<u64>().ok())
+        else {
+            return false;
+        };
+        if owners.len() == 1 {
+            remainder = amount;
+        } else {
+            if amount >= remainder
+                || leg.get("ataCreationRequired").is_some_and(|v| v != false)
+                || leg
+                    .get("memo")
+                    .is_some_and(|v| v.as_str().is_none_or(|m| m.len() > 566))
+            {
+                return false;
+            }
+            remainder -= amount;
+        }
+    }
+    true
+}
+
 fn prepare(request: &VerifyRequest) -> Result<Value, Error> {
     let mut body: Value = serde_json::from_str(request.as_str()).map_err(|_| invalid("request"))?;
     if body["x402Version"] != 2 {

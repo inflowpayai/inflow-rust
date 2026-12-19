@@ -1,5 +1,8 @@
 use crate::{CancellationToken, ClientOptions, Error, OriginalJson, PaymentRequired, invalid};
-use inflow_x402::{PaymentRequirements, internal::X402Client};
+use inflow_x402::{
+    PaymentRequirements,
+    internal::{X402Client, supports_solana_terms},
+};
 use serde_json::Value;
 use std::{
     sync::{
@@ -182,7 +185,9 @@ fn supports(supported: &Value, requirement: &Value) -> bool {
         && requirement["extra"]["assetTransferMethod"] != "permit2"
         && supported["kinds"].as_array().is_some_and(|kinds| {
             kinds.iter().any(|kind| {
-                kind["scheme"] == requirement["scheme"] && kind["network"] == requirement["network"]
+                kind["scheme"] == requirement["scheme"]
+                    && kind["network"] == requirement["network"]
+                    && supports_solana_terms(requirement, Some(kind))
             })
         })
 }

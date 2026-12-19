@@ -12,6 +12,7 @@ include = ["src/**", "tests/**", "README.md", "LICENSE"]
 
 [dependencies]
 base64.workspace = true
+five8 = "1"
 http.workspace = true
 inflow-core = { path = "../inflow-core", version = "0.6.0" }
 serde_json.workspace = true

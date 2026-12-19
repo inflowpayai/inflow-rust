@@ -210,12 +210,25 @@ async fn gateway_only_is_distinct_from_empty_or_other_unsupported_offers() {
 
 #[tokio::test]
 async fn gateway_402_never_signs_or_retries_the_resource() {
+    refused_offer(
+        gateway_offer(),
+        "Circle Gateway payments are not supported by InFlow.",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn solana_split_402_never_signs_or_retries_the_resource() {
+    refused_offer(super::buyer::solana_offer(), "no supported payment option").await;
+}
+
+async fn refused_offer(offer: Value, message: &str) {
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
     };
     let mut r = required(None);
-    r.accepts = vec![serde_json::from_value(gateway_offer()).unwrap()];
+    r.accepts = vec![serde_json::from_value(offer).unwrap()];
     let challenge = inflow_x402::encode(&serde_json::to_value(r).unwrap());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/resource", listener.local_addr().unwrap());
@@ -251,10 +264,7 @@ async fn gateway_402_never_signs_or_retries_the_resource() {
         .err()
         .unwrap();
     assert_eq!(error.code, "X402_NO_MATCH");
-    assert_eq!(
-        error.message,
-        "Circle Gateway payments are not supported by InFlow."
-    );
+    assert_eq!(error.message, message);
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     let listener = server.await.unwrap();
     assert!(

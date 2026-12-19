@@ -28,6 +28,11 @@ pub(crate) fn prepare(method: Method, config: &Value, input: Value) -> Result<Va
         json!({"amount":"100", "currency":"usd", "methodDetails":{
             "networkId":details["networkId"], "paymentMethodTypes":details["paymentMethodTypes"]}})
     };
+    if method == Method::Stripe
+        && let Some(livemode) = details["livemode"].as_bool()
+    {
+        configured["methodDetails"]["livemode"] = json!(livemode);
+    }
     if method == Method::Card
         && let Some(billing) = details.get("billingRequired")
     {

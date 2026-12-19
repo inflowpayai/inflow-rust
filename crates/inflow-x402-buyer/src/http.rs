@@ -4,7 +4,9 @@ use crate::{
     buyer::{cancelled, is_circle_gateway},
     invalid,
 };
-use inflow_x402::{decode, encode, generate_payment_id, identifier_entry};
+use inflow_x402::{
+    decode, encode, generate_payment_id, identifier_entry, internal::supports_solana_terms,
+};
 use reqwest::{Request, Response, StatusCode, header::HeaderValue};
 use serde_json::Value;
 use std::{future::Future, pin::Pin, sync::Arc};
@@ -108,7 +110,15 @@ impl HttpBuyer {
                 .sign(&requirement, required, options, wait, cancellation)
                 .await;
         }
-        let required_wire = proto::PaymentRequired::V2(required.clone());
+        let mut external = required.clone();
+        external.accepts.retain(|offer| {
+            !serde_json::from_str::<Value>(offer.0.get())
+                .is_ok_and(|value| !supports_solana_terms(&value, None))
+        });
+        if external.accepts.is_empty() && !required.accepts.is_empty() {
+            return Err(Error::new("X402_NO_MATCH", "no supported payment option"));
+        }
+        let required_wire = proto::PaymentRequired::V2(external);
         let candidates: Vec<_> = self
             .schemes
             .iter()
