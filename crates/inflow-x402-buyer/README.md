@@ -164,6 +164,12 @@ yourself. The adapter sends at most one paid retry and follows no redirects, so 
 does not forward payment or service-authentication credentials to another destination.
 It also does not replace an existing payment header after another 402 response.
 
+For exact Solana splits, managed signing requires existing token accounts and
+a matching platform `maxSplits` limit. `HttpBuyer` skips split offers for all
+external signers, including custom clients, and keeps ordinary offers eligible.
+The [upstream signer](https://github.com/x402-rs/x402-rs/issues/154) can sign
+the entire amount to the primary recipient when called directly.
+
 ### External Solana transaction versions
 
 The re-exported `solana::V2SolanaExactClient` from `x402-chain-solana` 2.0.2

@@ -12,6 +12,27 @@ fn configuration(method: Method) -> Value {
 }
 
 #[tokio::test]
+async fn stripe_challenge_carries_profile_mode_when_present() {
+    for mode in [Some(true), Some(false), None] {
+        let mut config = configuration(Method::Stripe);
+        if let Some(value) = mode {
+            config["supportedMethods"][0]["methodDetails"]["livemode"] = json!(value);
+        }
+        let (seller, _) = seller(vec![Reply::Config(config)]).await;
+        let offer = seller
+            .offer(Method::Stripe, json!({"amount":"1"}), Default::default())
+            .unwrap();
+        let header = inflow_mpp::render_challenge(&offer.challenge(None).unwrap()).unwrap();
+        let challenges = inflow_mpp::parse_challenges(&[&header]).unwrap();
+        let request: Value = challenges[0].request.decode().unwrap();
+        assert_eq!(
+            request["methodDetails"].get("livemode"),
+            mode.map(Value::Bool).as_ref()
+        );
+    }
+}
+
+#[tokio::test]
 async fn exact_dollars_and_authoritative_configuration() {
     for method in [Method::Stripe, Method::Card] {
         let (seller, script) = seller(vec![Reply::Config(configuration(method))]).await;

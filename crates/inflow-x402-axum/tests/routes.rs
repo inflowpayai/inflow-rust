@@ -26,7 +26,13 @@ impl Transport for Platform {
         request: TransportRequest,
     ) -> Pin<Box<dyn Future<Output = Result<TransportResponse, TransportError>> + Send + '_>> {
         Box::pin(async move {
-            let body = if request.url.ends_with("/verify") {
+            let body = if request.url.ends_with("/config") {
+                let network = "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1";
+                json!({"paymentMethods":[],
+                    "wallets":[{"blockchain":"SOLANA","address":"So11111111111111111111111111111111111111112","feePayer":"11111111111111111111111111111111"}],
+                    "assets":[{"blockchain":"SOLANA","currency":"USDC","assetName":"USDC","assetId":"4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU","decimals":6,"network":network,"assetTransferMethod":"solana"}],
+                    "supported":[{"x402Version":2,"scheme":"exact","network":network,"extra":{"maxSplits":2,"transactionVersions":[0,1]}}]})
+            } else if request.url.ends_with("/verify") {
                 json!({"isValid":self.valid,"payer":"buyer","invalidReason":"declined"})
             } else if request.url.ends_with("/settle") {
                 json!({"success":self.settled,"transaction":"tx","network":"inflow:1","errorReason":"declined",
@@ -402,4 +408,97 @@ fn rejects_unsafe_or_unsupported_route_configuration() {
     let mut r = route();
     r.extensions.insert("future".into(), json!({}));
     assert!(payment_layer(facilitator(&p), r, "https://example.com/").is_err());
+}
+
+#[tokio::test]
+async fn solana_splits_bind_the_challenge_verification_and_settlement() {
+    use inflow_x402_seller::{Authentication, CancellationToken, OfferOptions, Seller};
+    let platform = Platform {
+        calls: Default::default(),
+        valid: true,
+        settled: true,
+        status: 200,
+    };
+    let token = CancellationToken::new();
+    let seller = Seller::new(
+        ClientOptions {
+            authentication: Authentication::ApiKey("fixture".into()),
+            transport: Some(Arc::new(platform.clone())),
+            ..Default::default()
+        },
+        &token,
+    )
+    .await
+    .unwrap();
+    let mut route = seller
+        .route(&OfferOptions::new("0.001 USDC"), &token)
+        .await
+        .unwrap();
+    let splits = vec![
+        json!({"payTo":"Vote111111111111111111111111111111111111111","amount":"200","memo":"first"}),
+        json!({"payTo":"Stake11111111111111111111111111111111111111","amount":"300"}),
+    ];
+    let mut expected = json!(route.accepts[0]);
+    assert_eq!(expected["amount"], "1000");
+    expected["extra"]["splits"] = json!(splits);
+    seller
+        .set_solana_splits(&mut route.accepts[0], splits, &token)
+        .await
+        .unwrap();
+    let layer = payment_layer(
+        seller.facilitator(),
+        route,
+        "https://merchant.example/report",
+    )
+    .unwrap();
+    let app = Router::new().route("/report", get(|| async { "report" }).route_layer(layer));
+    let response = app
+        .clone()
+        .oneshot(http::Request::get("/report").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 402);
+    let required =
+        inflow_x402::decode(response.headers()["payment-required"].to_str().unwrap()).unwrap();
+    assert_eq!(required["accepts"][0], expected);
+    platform.calls.lock().unwrap().clear();
+    for change in ["amount", "recipient", "order", "omit", "original"] {
+        let mut accepted = expected.clone();
+        let legs = &mut accepted["extra"]["splits"];
+        match change {
+            "amount" => legs[0]["amount"] = json!("201"),
+            "recipient" => legs[0]["payTo"] = json!("11111111111111111111111111111111"),
+            "order" => legs.as_array_mut().unwrap().reverse(),
+            "omit" => {
+                accepted["extra"].as_object_mut().unwrap().remove("splits");
+            }
+            _ => {}
+        }
+        let payload =
+            json!({"x402Version":2,"accepted":accepted,"payload":{"transaction":"fixture"}});
+        let response = app
+            .clone()
+            .oneshot(
+                http::Request::get("/report")
+                    .header("payment-signature", inflow_x402::encode(&payload))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let calls = platform.calls.lock().unwrap();
+        if change != "original" {
+            assert_eq!(response.status(), 402);
+            assert!(calls.is_empty());
+            continue;
+        }
+        assert_eq!(response.status(), 200);
+        assert_eq!(calls.len(), 2);
+        for (request, endpoint) in calls.iter().zip(["/verify", "/settle"]) {
+            assert!(request.url.ends_with(endpoint));
+            let body: Value = serde_json::from_slice(&request.body).unwrap();
+            assert_eq!(body["paymentRequirements"], expected);
+            assert_eq!(body["paymentPayload"]["accepted"], expected);
+        }
+    }
 }

@@ -1087,3 +1087,162 @@ async fn decimal_balance_boundaries_do_not_promote_an_unaffordable_offer() {
         assert_eq!(selected.0.get(), r.accepts[expected].0.get());
     }
 }
+
+pub(super) fn solana_offer() -> Value {
+    json!({"scheme":"exact","network":"solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1",
+        "amount":"1000","asset":"4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
+        "payTo":"So11111111111111111111111111111111111111112","maxTimeoutSeconds":60,
+        "extra":{"transactionVersions":[0,1],"feePayer":"11111111111111111111111111111111",
+        "splits":[{"payTo":"Vote111111111111111111111111111111111111111","amount":"200","memo":"first"},
+                  {"payTo":"Stake11111111111111111111111111111111111111","amount":"799","ataCreationRequired":false}]}})
+}
+
+pub(super) fn solana_required(offers: Vec<Value>) -> PaymentRequired<OriginalJson> {
+    serde_json::from_value(
+        json!({"x402Version":2,"resource":{"url":"https://merchant.example"},"accepts":offers}),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn managed_solana_split_preserves_gross_and_ordered_distribution() {
+    let offer = solana_offer();
+    let mut invalid = offer.clone();
+    invalid["extra"]["splits"][1]["amount"] = json!("800");
+    let r = solana_required(vec![invalid, offer.clone()]);
+    let caps = json!({"kinds":[{"x402Version":2,"scheme":"exact","network":offer["network"],"extra":{"maxSplits":2}}]});
+    let (buyer, platform) = setup(vec![
+        (200, caps),
+        (
+            200,
+            json!({"transactionId":"tx","approvalId":"approval","approvalStatus":"APPROVED"}),
+        ),
+        (
+            200,
+            json!({"encodedPayload":"signed","paymentPayload":{"payload":{"transactionId":"tx"}}}),
+        ),
+    ])
+    .await;
+    let token = CancellationToken::new();
+    buyer.refresh_supported(&token).await.unwrap();
+    let payment = HttpBuyer::new(Some(buyer))
+        .unwrap()
+        .payment(&r, SignOptions::default(), WaitOptions::default(), &token)
+        .await
+        .unwrap();
+    assert_eq!(payment.transaction_id.as_deref(), Some("tx"));
+    let requests = platform.requests.lock().unwrap();
+    assert_eq!(requests.len(), 4);
+    let body: Value = serde_json::from_slice(&requests[2].body).unwrap();
+    assert_eq!(body["accept"], offer);
+}
+
+#[tokio::test]
+async fn solana_split_limits_and_invalid_terms_stop_before_approval() {
+    let offer = solana_offer();
+    let token = CancellationToken::new();
+    let (buyer, platform) = setup(vec![]).await;
+    let r = solana_required(vec![offer.clone()]);
+    for (version, extra, allowed) in [
+        (2, json!({}), false),
+        (2, json!({"maxSplits":0}), false),
+        (2, json!({"maxSplits":1}), false),
+        (2, json!({"maxSplits":"2"}), false),
+        (1, json!({"maxSplits":2}), false),
+        (2, json!({"maxSplits":10}), true),
+    ] {
+        let kind = json!({"x402Version":version,"scheme":"exact","network":offer["network"],"extra":extra});
+        platform
+            .responses
+            .lock()
+            .unwrap()
+            .push_back((200, json!({"kinds":[kind]})));
+        buyer.refresh_supported(&token).await.unwrap();
+        assert_eq!(
+            buyer.supports(&r.accepts[0], &token).await.unwrap(),
+            allowed
+        );
+        if !allowed {
+            assert!(buyer.select(&r, &token).await.unwrap().is_none());
+            assert_eq!(
+                buyer
+                    .sign(
+                        &r.accepts[0],
+                        &r,
+                        SignOptions::default(),
+                        WaitOptions::default(),
+                        &token
+                    )
+                    .await
+                    .err()
+                    .unwrap()
+                    .code,
+                "X402_ADAPTER_ROUTING_ERROR"
+            );
+        }
+    }
+    let mut boundary = offer.clone();
+    let legs: Vec<_> = (1..=9)
+        .map(|i| {
+            let mut address = [0u8; 44];
+            let len = five8::encode_32(&[i; 32], &mut address);
+            json!({"payTo":std::str::from_utf8(&address[..len as usize]).unwrap(),"amount":"1"})
+        })
+        .collect();
+    for n in [0, 8, 9] {
+        boundary["extra"]["splits"] = json!(legs[..n]);
+        assert_eq!(
+            buyer
+                .supports(&solana_required(vec![boundary.clone()]).accepts[0], &token)
+                .await
+                .unwrap(),
+            n <= 8
+        );
+    }
+    let mut plain = offer.clone();
+    plain["extra"].as_object_mut().unwrap().remove("splits");
+    assert!(
+        buyer
+            .supports(&solana_required(vec![plain.clone()]).accepts[0], &token)
+            .await
+            .unwrap()
+    );
+    plain["extra"]["ataCreationRequired"] = json!(true);
+    assert!(
+        !buyer
+            .supports(&solana_required(vec![plain]).accepts[0], &token)
+            .await
+            .unwrap()
+    );
+    for (path, value) in [
+        ("/extra/splits/1/payTo", json!(1)),
+        ("/amount", json!("18446744073709551616")),
+        ("/extra/splits", Value::Null),
+        ("/extra/splits/1/ataCreationRequired", json!(true)),
+        ("/extra/splits/0/memo", json!("a".repeat(567))),
+        ("/extra/splits/0/memo", json!(1)),
+        ("/extra/splits/0/payTo", json!("invalid")),
+        ("/extra/splits/0/payTo", offer["payTo"].clone()),
+        (
+            "/extra/splits/0/payTo",
+            offer["extra"]["splits"][1]["payTo"].clone(),
+        ),
+        ("/extra/splits/0/amount", json!("0")),
+        ("/extra/splits/0/amount", json!("+1")),
+        ("/extra/splits/0/amount", json!(1)),
+        ("/extra/splits/0/amount", json!("201")),
+        ("/extra/splits/0/amount", json!("202")),
+    ] {
+        let mut bad = offer.clone();
+        *bad.pointer_mut(path).expect(path) = value;
+        let req = solana_required(vec![bad]);
+        assert!(
+            !buyer
+                .supports(&req.accepts[0], &token)
+                .await
+                .unwrap_or(false),
+            "{path}"
+        );
+    }
+    assert_eq!(platform.requests.lock().unwrap().len(), 7);
+}

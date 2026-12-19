@@ -737,3 +737,65 @@ async fn malformed_or_failed_refresh_is_not_used_to_advertise_a_route() {
     bad.authentication = Authentication::ApiKey("bad\rkey".into());
     assert!(Seller::new(bad, &t).await.is_err());
 }
+
+#[tokio::test]
+async fn solana_splits_reject_unsupported_and_invalid_changes_atomically() {
+    let s = fixture();
+    let seller = seller(&s).await;
+    let token = CancellationToken::new();
+    let mut offer:PaymentRequirements=serde_json::from_value(json!({"scheme":"exact","network":"solana:mainnet","asset":"mint","payTo":"So11111111111111111111111111111111111111112","amount":"1000","maxTimeoutSeconds":60,"extra":{"feePayer":"sponsor"}})).unwrap();
+    let first = json!({"payTo":"Vote111111111111111111111111111111111111111","amount":"200"});
+    let second = json!({"payTo":"Stake11111111111111111111111111111111111111","amount":"300"});
+    for limit in [None, Some(0), Some(1)] {
+        let mut kinds = json!([
+            {"x402Version":1,"scheme":"exact","network":"solana:mainnet","extra":{"maxSplits":8}},
+            {"x402Version":2,"scheme":"exact","network":"solana:other","extra":{"maxSplits":8}},
+            {"x402Version":2,"scheme":"upto","network":"solana:mainnet","extra":{"maxSplits":8}}]);
+        if let Some(n) = limit {
+            kinds.as_array_mut().unwrap().push(json!({"x402Version":2,"scheme":"exact","network":"solana:mainnet","extra":{"maxSplits":n}}));
+        }
+        s.0.lock().unwrap().config["supported"] = kinds;
+        seller.refresh_config(&token).await.unwrap();
+        let original = offer.clone();
+        assert!(
+            seller
+                .set_solana_splits(&mut offer, vec![first.clone(), second.clone()], &token)
+                .await
+                .is_err()
+        );
+        assert_eq!(offer, original);
+    }
+    seller
+        .set_solana_splits(&mut offer, vec![first.clone()], &token)
+        .await
+        .unwrap();
+    let original = offer.clone();
+    for splits in [
+        vec![],
+        vec![json!({"payTo":offer.pay_to,"amount":"1"})],
+        vec![json!({"payTo":first["payTo"],"amount":"1000"})],
+        vec![json!({"payTo":first["payTo"],"amount":"1","ataCreationRequired":true})],
+    ] {
+        assert!(
+            seller
+                .set_solana_splits(&mut offer, splits, &token)
+                .await
+                .is_err()
+        );
+        assert_eq!(offer, original);
+    }
+    offer.extra = None;
+    assert!(
+        seller
+            .set_solana_splits(&mut offer, vec![first.clone()], &token)
+            .await
+            .is_err()
+    );
+    offer.scheme = "balance".into();
+    assert!(
+        seller
+            .set_solana_splits(&mut offer, vec![first], &token)
+            .await
+            .is_err()
+    );
+}

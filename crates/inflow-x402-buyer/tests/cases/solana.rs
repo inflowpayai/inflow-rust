@@ -86,3 +86,27 @@ async fn native_solana_signer_produces_verifiable_version_zero_transactions() {
             .unwrap();
     }
 }
+
+#[tokio::test]
+async fn external_solana_skips_splits_and_signs_the_ordinary_alternative() {
+    use super::buyer::{solana_offer, solana_required};
+    let signer = Arc::new(Keypair::new_from_array([7; 32]));
+    let client = HttpBuyer::new(None)
+        .unwrap()
+        .register(solana::V2SolanaExactClient::new(signer, rpc()));
+    let split = solana_offer();
+    let mut plain = split.clone();
+    plain["extra"]["splits"] = json!([]);
+    plain["extra"]["ataCreationRequired"] = json!(true);
+    let required = solana_required(vec![split, plain.clone()]);
+    let result = client
+        .payment(
+            &required,
+            SignOptions::default(),
+            WaitOptions::default(),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.payment_payload["accepted"], plain);
+}

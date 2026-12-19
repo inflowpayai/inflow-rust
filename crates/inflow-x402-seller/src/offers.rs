@@ -164,6 +164,43 @@ struct Method {
 }
 
 impl Seller {
+    /// Sets ordered additional recipients on one exact Solana offer. The primary receives
+    /// the remainder of the gross amount. Validation failure leaves the offer unchanged.
+    pub async fn set_solana_splits(
+        &self,
+        offer: &mut PaymentRequirements,
+        splits: Vec<Value>,
+        token: &CancellationToken,
+    ) -> Result<(), Error> {
+        let network = offer.network.to_string();
+        if offer.scheme != "exact" || !network.starts_with("solana:") || splits.is_empty() {
+            return Err(invalid(
+                "expected an exact Solana offer and at least one split",
+            ));
+        }
+        let config = self.config(token).await?;
+        let kind = config["supported"]
+            .as_array()
+            .and_then(|kinds| {
+                kinds.iter().find(|kind| {
+                    kind["x402Version"] == 2
+                        && kind["scheme"] == "exact"
+                        && kind["network"] == network
+                })
+            })
+            .ok_or_else(|| invalid("no matching exact Solana capability"))?;
+        let mut candidate = json!(offer);
+        let extra = candidate["extra"]
+            .as_object_mut()
+            .ok_or_else(|| invalid("missing Solana offer metadata"))?;
+        extra.insert("splits".into(), Value::Array(splits));
+        if !inflow_x402::internal::supports_solana_terms(&candidate, Some(kind)) {
+            return Err(invalid("invalid or unsupported Solana splits"));
+        }
+        offer.extra = Some(candidate["extra"].take());
+        Ok(())
+    }
+
     pub async fn offers(
         &self,
         options: &OfferOptions,
