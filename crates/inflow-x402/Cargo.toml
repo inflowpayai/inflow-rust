@@ -14,7 +14,7 @@ include = ["src/**", "tests/**", "README.md", "LICENSE"]
 base64.workspace = true
 five8 = "1"
 http.workspace = true
-inflow-core = { path = "../inflow-core", version = "0.6.0" }
+inflow-core = { path = "../inflow-core", version = "0.7.0" }
 serde_json.workspace = true
 sha2.workspace = true
 tokio.workspace = true
